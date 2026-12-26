@@ -1,0 +1,30 @@
+name: Weekly Mentor for qofpath
+
+on:
+  schedule:
+    - cron: '0 17 * * 0' # Каждое воскресенье в 17:00 UTC (19:00 IST зимой)
+  workflow_dispatch:      # Можно запускать вручную кнопкой
+
+jobs:
+  run-mentor:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install dependencies
+        run: pip install telethon google-genai requests
+
+      - name: Run mentor
+        env:
+          TG_API_ID: ${{ secrets.TG_API_ID }}
+          TG_API_HASH: ${{ secrets.TG_API_HASH }}
+          TG_SESSION_STRING: ${{ secrets.TG_SESSION_STRING }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
+          TG_MY_CHAT_ID: ${{ secrets.TG_MY_CHAT_ID }}
+        run: python mentor.py
