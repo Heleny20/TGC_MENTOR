@@ -1,59 +1,70 @@
 import os
-import asyncio
 import requests
+from bs4 import BeautifulSoup
 from datetime import datetime, timezone
-from telethon import TelegramClient
-from telethon.sessions import StringSession
 from google import genai
 
-# --- НАСТРОЙКИ (берутся из переменных окружения / GitHub Secrets) ---
-API_ID = int(os.environ["TG_API_ID"])
-API_HASH = os.environ["TG_API_HASH"]
-SESSION_STRING = os.environ["TG_SESSION_STRING"]
-
+# --- НАСТРОЙКИ (нужны только 3 секрета!) ---
 GEMINI_API_KEY = os.environ["GEMINI_API_KEY"]
-BOT_TOKEN = os.environ["TG_BOT_TOKEN"]      # Токен твоего бота, который пишет в личку
-MY_CHAT_ID = os.environ["TG_MY_CHAT_ID"]    # Твой личный chat_id в Telegram
+BOT_TOKEN = os.environ["TG_BOT_TOKEN"]
+MY_CHAT_ID = os.environ["TG_MY_CHAT_ID"]
 
-CHANNEL_USERNAME = "qofpath"
+CHANNEL_URL = "https://t.me/s/qofpath"
 POSTS_LIMIT = 15  # Сколько последних постов анализировать
 
-# --- СБОР ДАННЫХ ИЗ КАНАЛА ---
-async def fetch_channel_posts():
+
+# --- СБОР ДАННЫХ С ПУБЛИЧНОЙ СТРАНИЦЫ КАНАЛА ---
+def fetch_channel_posts():
+    headers = {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"
+    }
+    resp = requests.get(CHANNEL_URL, headers=headers, timeout=30)
+    resp.raise_for_status()
+
+    soup = BeautifulSoup(resp.text, "html.parser")
+    wraps = soup.find_all("div", class_="tgme_widget_message_wrap")
+
+    # Берём последние POSTS_LIMIT сообщений с конца страницы
+    recent_wraps = wraps[-POSTS_LIMIT:]
     posts_data = []
-    async with TelegramClient(StringSession(SESSION_STRING), API_ID, API_HASH) as client:
-        async for message in client.iter_messages(CHANNEL_USERNAME, limit=POSTS_LIMIT):
-            # Пропускаем чисто сервисные сообщения без текста и медиа
-            if not message.text and not message.media:
-                continue
 
-            text = (message.text or "[Пост с картинкой/медиа без текста]").strip()
-            # Слегка обрезаем слишком длинные посты, чтобы не перегружать контекст
-            if len(text) > 1200:
-                text = text[:1200] + "..."
+    for wrap in recent_wraps:
+        # Текст поста
+        text_div = wrap.find("div", class_="tgme_widget_message_text")
+        if text_div:
+            text = text_div.get_text(separator="\n").strip()
+        else:
+            text = "[Пост с картинкой или медиа без текста]"
 
-            date_str = message.date.strftime("%Y-%m-%d %H:%M") if message.date else "неизвестно"
-            views = message.views or 0
-            forwards = message.forwards or 0
-            comments = message.replies.replies if message.replies else 0
+        if len(text) > 1200:
+            text = text[:1200] + "..."
 
-            # Собираем реакции с разбивкой по эмодзи
-            reactions_list = []
-            if message.reactions and message.reactions.results:
-                for r in message.reactions.results:
-                    emoji = getattr(r.reaction, "emoticon", "custom")
-                    reactions_list.append(f"{emoji}: {r.count}")
-            reactions_str = ", ".join(reactions_list) if reactions_list else "нет реакций"
+        # Дата
+        time_tag = wrap.find("time", class_="time")
+        date_str = time_tag["datetime"][:16].replace("T", " ") if time_tag and time_tag.has_attr("datetime") else "неизвестно"
 
-            posts_data.append(
-                f"Дата: {date_str}\n"
-                f"Просмотры: {views} | Репосты: {forwards} | Комментарии: {comments}\n"
-                f"Реакции: {reactions_str}\n"
-                f"Текст:\n{text}\n"
-                f"{'-' * 40}"
-            )
+        # Просмотры
+        views_span = wrap.find("span", class_="tgme_widget_message_views")
+        views = views_span.get_text(strip=True) if views_span else "0"
+
+        # Реакции
+        reactions_list = []
+        for r_span in wrap.find_all("span", class_="tgme_reaction"):
+            r_text = r_span.get_text(" ", strip=True)
+            if r_text:
+                reactions_list.append(r_text)
+        reactions_str = ", ".join(reactions_list) if reactions_list else "нет реакций"
+
+        posts_data.append(
+            f"Дата: {date_str}\n"
+            f"Просмотры: {views}\n"
+            f"Реакции: {reactions_str}\n"
+            f"Текст:\n{text}\n"
+            f"{'-' * 40}"
+        )
 
     return "\n\n".join(posts_data)
+
 
 # --- АНАЛИЗ С ПОМОЩЬЮ GEMINI ---
 def ask_mentor(posts_summary):
@@ -64,7 +75,7 @@ def ask_mentor(posts_summary):
 Сегодня {today}. Ты — бережный, внимательный и трезвый ментор телеграм-канала @qofpath.
 О канале: автор Елена (Лета) пишет о народных куклах-мотанках, колоде метафорических карт МАК37, книге «37 граней смысла», сгулот, праздниках и житейских смыслах. Есть свой ИИ-бот @Mac37_bot и профиль в Pinterest.
 
-Вот последние {POSTS_LIMIT} постов из канала с реальными цифрами (просмотры, репосты, реакции, комментарии):
+Вот последние {POSTS_LIMIT} постов из канала с реальными просмотрами и реакциями:
 
 {posts_summary}
 
@@ -78,14 +89,16 @@ def ask_mentor(posts_summary):
 5. Укладывайся в 1500–2000 символов, чтобы письмо было легко прочитать с телефона.
 
 Структура разбора:
-— **Что реально сработало.** Назови 1–2 конкретных поста, где лучше всего откликнулись репостами, реакциями или просмотрами. Коротко объясни почему.
-— **Где тишина или перекос.** Аккуратно отметь, если какие-то темы собрали просмотры без реакций или если подряд вышло слишком много тяжёлых/однотипных постов.
-— **Один спокойный шаг на неделю.** Предложи ровно одно конкретное и посильное действие (на 10–15 минут), которое поможет каналу расти: например, перенести сильный абзац в Pinterest, дать лёгкое продолжение успешной теме или мягко связать свежий пост с @Mac37_bot.
+— Что реально сработало. Назови 1–2 конкретных поста, где лучше всего откликнулись реакциями или просмотрами. Коротко объясни почему.
+— Где тишина или перекос. Аккуратно отметь, если какие-то темы собрали просмотры без реакций или если подряд вышло слишком много тяжёлых или однотипных постов.
+— Один спокойный шаг на неделю. Предложи ровно одно конкретное и посильное действие (на 10–15 минут), которое поможет каналу расти: например, перенести сильный абзац в Pinterest, дать лёгкое продолжение успешной теме или мягко связать свежий пост с @Mac37_bot.
 """
 
     models_to_try = [
-        "gemini-2.5-flash",
-        "gemini-2.0-flash",
+      "gemini-3.6-flash",       # основная
+    "gemini-3.5-flash-lite",  # запасная 1 (быстрая, редко ловит 503)
+    "gemini-3.1-flash-lite",  # запасная 2
+    "gemini-3.8-flash",       # запасная 3
     ]
 
     last_error = None
@@ -102,10 +115,10 @@ def ask_mentor(posts_summary):
 
     raise RuntimeError(f"Не удалось получить ответ от Gemini: {last_error}")
 
+
 # --- ОТПРАВКА В ЛИЧКУ TELEGRAM ---
 def send_to_telegram(text):
     url = f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage"
-    # Режем на куски, если вдруг ответ длиннее лимита Telegram
     for i in range(0, len(text), 4000):
         chunk = text[i:i + 4000]
         payload = {
@@ -115,9 +128,10 @@ def send_to_telegram(text):
         r = requests.post(url, json=payload, timeout=30)
         r.raise_for_status()
 
-async def main():
-    print("Собираю посты из @qofpath...")
-    posts_summary = await fetch_channel_posts()
+
+def main():
+    print("Собираю посты с t.me/s/qofpath...")
+    posts_summary = fetch_channel_posts()
     if not posts_summary:
         print("Посты не найдены.")
         return
@@ -129,5 +143,6 @@ async def main():
     send_to_telegram(mentor_reply)
     print("Готово!")
 
+
 if __name__ == "__main__":
-    asyncio.run(main())
+    main()
