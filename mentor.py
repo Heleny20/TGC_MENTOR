@@ -12,6 +12,7 @@ MY_CHAT_ID = os.environ["TG_MY_CHAT_ID"]
 
 CHANNEL_URL = "https://t.me/s/qofpath"
 POSTS_LIMIT = 15  # Сколько последних настоящих постов анализировать
+MEMORY_FILE = "last_report.txt"
 
 
 def parse_number(raw: str) -> int:
@@ -136,15 +137,38 @@ def fetch_channel_posts():
     return "\n\n".join(formatted), avg_views, avg_err
 
 
-def ask_mentor(posts_summary, avg_views, avg_err):
+def load_last_report():
+    if os.path.exists(MEMORY_FILE):
+        with open(MEMORY_FILE, "r", encoding="utf-8") as f:
+            return f.read().strip()
+    return ""
+
+
+def save_last_report(text):
+    with open(MEMORY_FILE, "w", encoding="utf-8") as f:
+        f.write(text.strip())
+
+
+def ask_mentor(posts_summary, avg_views, avg_err, last_report=""):
     client = genai.Client(api_key=GEMINI_API_KEY)
     today = datetime.now(timezone.utc).strftime("%d.%m.%Y")
+
+    memory_block = ""
+    if last_report:
+        memory_block = f"""
+Вот твой прошлый разбор (с прошлого запуска):
+---
+{last_report}
+---
+Обязательно учти его: в начале или в плане на неделю коротко проверь, сдвинулось ли то, что ты предлагал раньше (появился ли обещанный пост, изменилась ли подача, пропал ли шаблонный подвал). Не повторяй один и тот же совет слово в слово.
+"""
 
     prompt = f"""
 Сегодня {today}. Ты — аналитический ментор телеграм-канала @qofpath.
 О канале: автор Елена (Лета) пишет о народных куклах-мотанках, колоде метафорических карт МАК37, книге «37 граней смысла», сгулот, праздниках и житейских смыслах. Есть свой ИИ-бот @Mac37_bot и профиль в Pinterest (@leta_q).
 
 Средние просмотры по зрелым постам (старше 48 часов): {avg_views}.
+{memory_block}
 Вот последние {POSTS_LIMIT} настоящих постов из канала (без системных пинов и пустых картинок):
 
 {posts_summary}
@@ -223,13 +247,21 @@ def main():
         print("Настоящие посты не найдены.")
         return
 
+    last_report = load_last_report()
+    if last_report:
+        print("Загружена память прошлого разбора.")
+    else:
+        print("Прошлого разбора пока нет — начинаем с чистого листа.")
+
     print(f"Средние по выборке: {avg_views} просмотров, ERR {avg_err}%.")
     print("Отправляю ментору на разбор...")
-    mentor_reply = ask_mentor(posts_summary, avg_views, avg_err)
+    mentor_reply = ask_mentor(posts_summary, avg_views, avg_err, last_report)
 
     print("Отправляю письмо в Telegram...")
     send_to_telegram(mentor_reply)
-    print("Готово!")
+
+    save_last_report(mentor_reply)
+    print("Готово! Память обновлена.")
 
 
 if __name__ == "__main__":
