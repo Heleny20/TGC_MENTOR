@@ -71,7 +71,7 @@ def ask_mentor(posts_summary):
     client = genai.Client(api_key=GEMINI_API_KEY)
     today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
 
-        prompt = f"""
+    prompt = f"""
 Сегодня {today}. Ты — аналитический ментор телеграм-канала @qofpath.
 О канале: автор Елена (Лета) пишет о народных куклах-мотанках, колоде метафорических карт МАК37, книге «37 граней смысла», сгулот, праздниках и житейских смыслах. Есть свой ИИ-бот @Mac37_bot и профиль в Pinterest (@leta_q).
 
