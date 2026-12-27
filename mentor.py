@@ -1,19 +1,35 @@
 import os
+import re
 import requests
 from bs4 import BeautifulSoup
 from datetime import datetime, timezone
 from google import genai
 
-# --- НАСТРОЙКИ (нужны только 3 секрета!) ---
+# --- НАСТРОЙКИ ---
 GEMINI_API_KEY = os.environ["GEMINI_API_KEY"]
 BOT_TOKEN = os.environ["TG_BOT_TOKEN"]
 MY_CHAT_ID = os.environ["TG_MY_CHAT_ID"]
 
 CHANNEL_URL = "https://t.me/s/qofpath"
-POSTS_LIMIT = 15  # Сколько последних постов анализировать
+POSTS_LIMIT = 15  # Сколько последних настоящих постов анализировать
 
 
-# --- СБОР ДАННЫХ С ПУБЛИЧНОЙ СТРАНИЦЫ КАНАЛА ---
+def parse_number(raw: str) -> int:
+    """Переводит строки вида '1.2K' или '17' в целое число."""
+    if not raw:
+        return 0
+    s = raw.strip().upper().replace(" ", "")
+    try:
+        if s.endswith("K"):
+            return int(float(s[:-1]) * 1000)
+        if s.endswith("M"):
+            return int(float(s[:-1]) * 1_000_000)
+        digits = re.sub(r"[^\d]", "", s)
+        return int(digits) if digits else 0
+    except ValueError:
+        return 0
+
+
 def fetch_channel_posts():
     headers = {
         "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"
@@ -24,85 +40,147 @@ def fetch_channel_posts():
     soup = BeautifulSoup(resp.text, "html.parser")
     wraps = soup.find_all("div", class_="tgme_widget_message_wrap")
 
-    # Берём последние POSTS_LIMIT сообщений с конца страницы
-    recent_wraps = wraps[-POSTS_LIMIT:]
-    posts_data = []
+    now = datetime.now(timezone.utc)
+    valid_posts = []
 
-    for wrap in recent_wraps:
-        # Текст поста
+    # Идём с конца, чтобы набрать ровно POSTS_LIMIT настоящих постов
+    for wrap in reversed(wraps):
+        if len(valid_posts) >= POSTS_LIMIT:
+            break
+
+        # 1. Пропускаем системные сообщения (пины, смена фото и т.п.)
+        if wrap.find("div", class_="tgme_widget_message_service_message"):
+            continue
+
+        # 2. Пропускаем пустые посты без текста
         text_div = wrap.find("div", class_="tgme_widget_message_text")
-        if text_div:
-            text = text_div.get_text(separator="\n").strip()
-        else:
-            text = "[Пост с картинкой или медиа без текста]"
+        if not text_div:
+            continue
+        text = text_div.get_text(separator="\n").strip()
+        if not text:
+            continue
 
         if len(text) > 1200:
             text = text[:1200] + "..."
 
-        # Дата
+        # 3. Дата и возраст поста в часах
         time_tag = wrap.find("time", class_="time")
-        date_str = time_tag["datetime"][:16].replace("T", " ") if time_tag and time_tag.has_attr("datetime") else "неизвестно"
+        date_str = "неизвестно"
+        age_hours = None
+        if time_tag and time_tag.has_attr("datetime"):
+            raw_dt = time_tag["datetime"]
+            try:
+                dt = datetime.fromisoformat(raw_dt.replace("Z", "+00:00"))
+                date_str = dt.strftime("%d.%m")
+                age_hours = int((now - dt).total_seconds() // 3600)
+            except ValueError:
+                date_str = raw_dt[:10]
 
-        # Просмотры
+        # 4. Просмотры
         views_span = wrap.find("span", class_="tgme_widget_message_views")
-        views = views_span.get_text(strip=True) if views_span else "0"
+        views = parse_number(views_span.get_text(strip=True)) if views_span else 0
 
-        # Реакции
+        # Если 0 просмотров и это старый пост — скорее всего, это технический дубль/пин
+        if views == 0 and (age_hours is None or age_hours > 24):
+            continue
+
+        # 5. Реакции и расчёт ERR
+        reactions_total = 0
         reactions_list = []
         for r_span in wrap.find_all("span", class_="tgme_reaction"):
             r_text = r_span.get_text(" ", strip=True)
             if r_text:
                 reactions_list.append(r_text)
-        reactions_str = ", ".join(reactions_list) if reactions_list else "нет реакций"
+                nums = re.findall(r"\d+(?:\.\d+)?[KMkm]?", r_text)
+                if nums:
+                    reactions_total += parse_number(nums[-1])
 
-        posts_data.append(
-            f"Дата: {date_str}\n"
-            f"Просмотры: {views}\n"
-            f"Реакции: {reactions_str}\n"
-            f"Текст:\n{text}\n"
+        reactions_str = ", ".join(reactions_list) if reactions_list else "нет"
+        err = round((reactions_total / views) * 100, 1) if views > 0 else 0.0
+        fresh_mark = " [СВЕЖИЙ, <48ч]" if (age_hours is not None and age_hours < 48) else ""
+
+        valid_posts.append({
+            "date": date_str,
+            "fresh": fresh_mark,
+            "views": views,
+            "reactions_total": reactions_total,
+            "reactions_str": reactions_str,
+            "err": err,
+            "text": text,
+        })
+
+    if not valid_posts:
+        return "", 0, 0.0
+
+    # Возвращаем в хронологическом порядке (от старых к новым)
+    valid_posts.reverse()
+
+    # Считаем средние только по не-свежим постам
+    mature_posts = [p for p in valid_posts if not p["fresh"] and p["views"] > 0]
+    if mature_posts:
+        avg_views = round(sum(p["views"] for p in mature_posts) / len(mature_posts), 1)
+        avg_err = round(sum(p["err"] for p in mature_posts) / len(mature_posts), 1)
+    else:
+        avg_views = 0
+        avg_err = 0.0
+
+    formatted = []
+    for p in valid_posts:
+        formatted.append(
+            f"Дата: {p['date']}{p['fresh']}\n"
+            f"Просмотры: {p['views']} | Реакций всего: {p['reactions_total']} ({p['reactions_str']}) | ERR: {p['err']}%\n"
+            f"Текст:\n{p['text']}\n"
             f"{'-' * 40}"
         )
 
-    return "\n\n".join(posts_data)
+    return "\n\n".join(formatted), avg_views, avg_err
 
 
-# --- АНАЛИЗ С ПОМОЩЬЮ GEMINI ---
-def ask_mentor(posts_summary):
+def ask_mentor(posts_summary, avg_views, avg_err):
     client = genai.Client(api_key=GEMINI_API_KEY)
-    today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    today = datetime.now(timezone.utc).strftime("%d.%m.%Y")
 
     prompt = f"""
 Сегодня {today}. Ты — аналитический ментор телеграм-канала @qofpath.
 О канале: автор Елена (Лета) пишет о народных куклах-мотанках, колоде метафорических карт МАК37, книге «37 граней смысла», сгулот, праздниках и житейских смыслах. Есть свой ИИ-бот @Mac37_bot и профиль в Pinterest (@leta_q).
 
-Вот последние {POSTS_LIMIT} постов из канала с датами, просмотрами и реакциями:
+Средние показатели по зрелым постам (старше 48 часов):
+— Средние просмотры: {avg_views}
+— Средний отклик (ERR = реакции / просмотры): {avg_err}%
+
+Вот последние {POSTS_LIMIT} настоящих постов из канала (без системных пинов и пустых картинок):
 
 {posts_summary}
 
 Твоя задача — дать сухой, содержательный и предметный разбор по делу.
 
 Правила стиля и подачи:
-1. Никакой лирики, общих комплиментов, вступлений про «уютное пространство» и финальных пожеланий «береги себя и побольше света». Начинай сразу с фактов.
-2. Обязательно указывай точные даты постов (в формате ДД.ММ) и реальные цифры (просмотры и количество реакций) для каждого упоминаемого поста.
-3. Чередуй короткие и длинные предложения. Пиши ясно, без канцелярита и без таблиц.
-4. Обязательно проставляй букву «ё», где она нужна.
-5. Не используй слова: психологическое зеркало, эпистемический, состояние джокера, хаос мыслей, когнитивная система, тупик, фатализм, замкнутый круг, автопилот, психология, тревожный хаос.
-6. Объём — до 1200–1500 символов. Лаконично и плотно.
-7. Не делай выводы о проседании по постам, которым меньше 48 часов (просто отмечай, что они ещё свежие).
-8. Не используй звёздочки ** для жирного шрифта — пиши обычным текстом, без markdown-разметки.
+1. Никакой лирики, общих комплиментов и финальных пожеланий. Начинай сразу с фактов.
+2. Обязательно указывай точные даты (ДД.ММ), просмотры, реакции и ERR% для каждого упоминаемого поста. Опирайся именно на ERR%, а не только на сырые просмотры.
+3. Не делай выводы о проседании по постам с пометкой [СВЕЖИЙ, <48ч] — просто одной строкой упомяни, что они ещё набирают просмотры.
+4. Чередуй короткие и длинные предложения. Пиши ясно, без канцелярита и без таблиц.
+5. Обязательно проставляй букву «ё», где она нужна.
+6. Не используй слова: психологическое зеркало, эпистемический, состояние джокера, хаос мыслей, когнитивная система, тупик, фатализм, замкнутый круг, автопилот, психология, тревожный хаос.
+7. Не используй звёздочки ** для жирного шрифта — пиши обычным текстом, без markdown-разметки.
+8. Объём — до 1500 символов. Лаконично и плотно.
 
 Строгая структура ответа:
-— **Точки роста.** 2–3 конкретных поста с точными датами, просмотрами и реакциями, которые сработали лучше среднего по выборке. По 1–2 предложения на каждый: что именно зацепило (тема, подача, формат) и почему.
-— **Проседания и перекосы.** Конкретные посты (с датами и цифрами), где были просмотры без реакций или явный спад охвата. Что могло сработать против текста (частота публикаций, тяжёлая тема, нехватка входа или перегруз ссылками).
-— **План на неделю (1 шаг).** Одно конкретное, измеримое действие с опорой на уже написанный пост (укажи дату поста и что именно с ним сделать: перенести в Pinterest, вынести в @Mac37_bot или дописать продолжение).
+Точки роста.
+2–3 конкретных поста с датами, просмотрами, реакциями и ERR%, которые выше среднего. По 1–2 предложения на каждый: что именно сработало (тема, подача, формат).
+
+Проседания и перекосы.
+Конкретные зрелые посты (с датами и цифрами), где ERR% ниже среднего или есть явный спад. Что могло сработать против текста.
+
+Взгляд нового читателя.
+В 2–3 предложениях оцени последние 3 поста глазами человека, который впервые попал в @qofpath и ничего не знает про МАК37, Лету и кукол. Что ему сразу понятно, а где он спотыкается.
+
+План на неделю (1 шаг).
+Одно конкретное, измеримое действие с опорой на уже написанный пост (укажи дату поста и что именно с ним сделать).
 """
 
-
     models_to_try = [
-      "gemini-3.6-flash",       # основная
-    "gemini-3.5-flash-lite",  # запасная 1 (быстрая, редко ловит 503)
-    "gemini-3.1-flash-lite",  # запасная 2
-    "gemini-3.8-flash",       # запасная 3
+        "gemini-2.5-flash",
+        "gemini-2.0-flash",
     ]
 
     last_error = None
@@ -120,28 +198,32 @@ def ask_mentor(posts_summary):
     raise RuntimeError(f"Не удалось получить ответ от Gemini: {last_error}")
 
 
-# --- ОТПРАВКА В ЛИЧКУ TELEGRAM ---
 def send_to_telegram(text):
-    url = f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage"
+    clean_token = BOT_TOKEN.strip()
+    clean_chat_id = MY_CHAT_ID.strip()
+    url = f"https://api.telegram.org/bot{clean_token}/sendMessage"
     for i in range(0, len(text), 4000):
         chunk = text[i:i + 4000]
         payload = {
-            "chat_id": MY_CHAT_ID,
+            "chat_id": clean_chat_id,
             "text": chunk,
         }
         r = requests.post(url, json=payload, timeout=30)
+        if not r.ok:
+            print("Ответ Telegram:", r.text)
         r.raise_for_status()
 
 
 def main():
     print("Собираю посты с t.me/s/qofpath...")
-    posts_summary = fetch_channel_posts()
+    posts_summary, avg_views, avg_err = fetch_channel_posts()
     if not posts_summary:
-        print("Посты не найдены.")
+        print("Настоящие посты не найдены.")
         return
 
+    print(f"Средние по выборке: {avg_views} просмотров, ERR {avg_err}%.")
     print("Отправляю ментору на разбор...")
-    mentor_reply = ask_mentor(posts_summary)
+    mentor_reply = ask_mentor(posts_summary, avg_views, avg_err)
 
     print("Отправляю письмо в Telegram...")
     send_to_telegram(mentor_reply)
